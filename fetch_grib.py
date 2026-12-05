@@ -864,6 +864,49 @@ def fetch_hires_hi_wind(session: requests.Session, cycle: datetime, workers: int
         print(f"  NOAA NBM 2.5 km unavailable ({e}); falling back to GFS 0.25 deg.", flush=True)
     return None
 
+
+def extract_top2_trains(part_dict: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Given regional partition arrays (T, N) for sw1, sw2, wv, pick at each (t, cell):
+      - Train 1 (hs1, dir1, per1): strongest valid wave partition
+      - Train 2 (hs2, dir2, per2): strongest remaining partition >= 25 deg from Train 1 and >= 0.25 m
+    """
+    h_stack = np.stack([part_dict["sw1_h"], part_dict["sw2_h"], part_dict["wvhgt"]], axis=0)
+    d_stack = np.stack([part_dict["sw1_d"], part_dict["sw2_d"], part_dict["wvdir"]], axis=0)
+    p_stack = np.stack([part_dict["sw1_p"], part_dict["sw2_p"], part_dict["wvper"]], axis=0)
+
+    valid = ~np.isnan(h_stack) & ~np.isnan(d_stack) & (h_stack >= 0.15)
+    score = np.where(valid, h_stack, -1.0)
+    order = np.argsort(-score, axis=0)  # (3, T, N), descending by height
+
+    t_len, n_pts = h_stack.shape[1], h_stack.shape[2]
+    tt = np.arange(t_len)[:, None]
+    nn = np.arange(n_pts)[None, :]
+
+    i0, i1, i2 = order[0], order[1], order[2]
+    v0 = valid[i0, tt, nn]
+    hs1 = np.where(v0, h_stack[i0, tt, nn], np.nan).astype(np.float32)
+    dir1 = np.where(v0, d_stack[i0, tt, nn] % 360.0, np.nan).astype(np.float32)
+    p0 = p_stack[i0, tt, nn]
+    per1 = np.where(v0, np.where(np.isnan(p0), 9.0, p0), np.nan).astype(np.float32)
+
+    hs2 = np.full((t_len, n_pts), np.nan, dtype=np.float32)
+    dir2 = np.full((t_len, n_pts), np.nan, dtype=np.float32)
+    per2 = np.full((t_len, n_pts), np.nan, dtype=np.float32)
+
+    for cand_idx in (i1, i2):
+        vc = valid[cand_idx, tt, nn] & v0 & np.isnan(hs2)
+        hc = h_stack[cand_idx, tt, nn]
+        dc = d_stack[cand_idx, tt, nn] % 360.0
+        pc = p_stack[cand_idx, tt, nn]
+        diff = np.abs(((dc - dir1) + 180.0) % 360.0 - 180.0)
+        take = vc & (hc >= 0.25) & (diff >= 25.0)
+        hs2 = np.where(take, hc, hs2)
+        dir2 = np.where(take, dc, dir2)
+        per2 = np.where(take, np.where(np.isnan(pc), 8.0, pc), per2)
+
+    return hs1, dir1, per1, hs2, dir2, per2
+
 # ---------- Main pipeline ----------
 
 def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) -> dict[str, Any]:
@@ -902,7 +945,13 @@ def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) 
     g_wd = np.full((wave96_count, n_g), np.nan, dtype=np.float32)
     hi_wh = np.full((wave96_count, n_hi), np.nan, dtype=np.float32)
     hi_dir = np.full((wave96_count, n_hi), np.nan, dtype=np.float32)
+    hi_per = np.full((wave96_count, n_hi), np.nan, dtype=np.float32)
     ca_wh = np.full((wave96_count, n_ca), np.nan, dtype=np.float32)
+    ca_dir = np.full((wave96_count, n_ca), np.nan, dtype=np.float32)
+    ca_per = np.full((wave96_count, n_ca), np.nan, dtype=np.float32)
+    part_keys = ("sw1_h", "sw1_d", "sw1_p", "sw2_h", "sw2_d", "sw2_p", "wvhgt", "wvdir", "wvper")
+    hi_parts = {k: np.full((wave96_count, n_hi), np.nan, dtype=np.float32) for k in part_keys}
+    ca_parts = {k: np.full((wave96_count, n_ca), np.nan, dtype=np.float32) for k in part_keys}
 
     spot_wave_keys = list(WAVE_FIELDS.keys())
     sp_data = {k: np.full((n_wf, n_sp), np.nan, dtype=np.float32) for k in spot_wave_keys}
@@ -923,7 +972,28 @@ def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) 
                     dvals = np.where(np.isnan(dvals), fallback, dvals)
                 dvals[~g_w_ok] = np.nan
                 g_wd[idx] = dvals
-                hi_dir[idx] = slice_box(fields[dkey], w_meta, hi_lats, hi_lons)
+                hi_d = slice_box(fields[dkey], w_meta, hi_lats, hi_lons)
+                ca_d = slice_box(fields[dkey], w_meta, ca_lats, ca_lons)
+                if "dirpw" in fields and dkey != "dirpw":
+                    hi_fb = slice_box(fields["dirpw"], w_meta, hi_lats, hi_lons)
+                    ca_fb = slice_box(fields["dirpw"], w_meta, ca_lats, ca_lons)
+                    hi_d = np.where(np.isnan(hi_d), hi_fb, hi_d)
+                    ca_d = np.where(np.isnan(ca_d), ca_fb, ca_d)
+                hi_dir[idx] = hi_d
+                ca_dir[idx] = ca_d
+            pkey = "sw1_p" if "sw1_p" in fields else "wvper"
+            if pkey in fields:
+                hi_p = slice_box(fields[pkey], w_meta, hi_lats, hi_lons)
+                ca_p = slice_box(fields[pkey], w_meta, ca_lats, ca_lons)
+                if "wvper" in fields and pkey != "wvper":
+                    hi_p = np.where(np.isnan(hi_p), slice_box(fields["wvper"], w_meta, hi_lats, hi_lons), hi_p)
+                    ca_p = np.where(np.isnan(ca_p), slice_box(fields["wvper"], w_meta, ca_lats, ca_lons), ca_p)
+                hi_per[idx] = hi_p
+                ca_per[idx] = ca_p
+            for pk in part_keys:
+                if pk in fields:
+                    hi_parts[pk][idx] = slice_box(fields[pk], w_meta, hi_lats, hi_lons)
+                    ca_parts[pk][idx] = slice_box(fields[pk], w_meta, ca_lats, ca_lons)
         for k in spot_wave_keys:
             if k in fields:
                 sv = fields[k][sp_r, sp_c]
@@ -1038,10 +1108,10 @@ def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) 
     g_ws_h = np.hypot(g_u_h, g_v_h) * MS_TO_KN
     g_wdir_h = (np.rad2deg(np.arctan2(-g_u_h, -g_v_h)) + 360.0) % 360.0
 
-    # Regional grids (96 h, 0.25 deg!)
-    hi_wh_h = interp_scalar_hourly(fhrs_w96, hi_wh, hrs_96)
-    hi_dir_h = interp_angle_hourly(fhrs_w96, hi_dir, hrs_96)
-    ca_wh_h = interp_scalar_hourly(fhrs_w96, ca_wh, hrs_96)
+    # Regional wave grids (3-hourly 0..96 h, 0.25 deg, with primary + secondary swell trains)
+    times_w96_3h = [(cycle + timedelta(hours=int(fh))).strftime("%Y-%m-%dT%H:00") for fh in fhrs_w96]
+    hi_hs1, hi_dir1, hi_per1, hi_hs2, hi_dir2, hi_per2 = extract_top2_trains(hi_parts)
+    ca_hs1, ca_dir1, ca_per1, ca_hs2, ca_dir2, ca_per2 = extract_top2_trains(ca_parts)
     hi_u_h = interp_scalar_hourly(fhrs_a96, hi_u10, hrs_96)
     hi_v_h = interp_scalar_hourly(fhrs_a96, hi_v10, hrs_96)
     hi_ws_h = np.hypot(hi_u_h, hi_v_h) * MS_TO_KN
@@ -1099,17 +1169,34 @@ def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) 
             write_json(cache_name("om", om_url(ls, os_, 4, "", "", "1")), om_chunk)
             write_json(cache_name("wind", wind_url(ls, os_, GLOBE_WIND_DAYS, "", "1", "2")), wind_chunk)
 
-        # B. Regional 0.25 deg grids (Hawaii wave, CA wave, Hawaii wind)
+        # B. Regional 0.25 deg grids (Hawaii wave + partitions, CA wave + partitions, Hawaii/CA wind)
         write_json("tilegrid.json", {
-            "lats": hi_lats, "lons": hi_lons, "times": times_96,
-            "hs": [to_list_round(hi_wh_h[:, j], 2) for j in range(n_hi)],
-            "dir": [to_list_round(hi_dir_h[:, j], 0) for j in range(n_hi)],
-            "built": built_iso, "source": "NOAA GFS-Wave GRIB2",
+            "layout": "time", "step_h": 3,
+            "lats": hi_lats, "lons": hi_lons, "times": times_w96_3h,
+            "hs":   [to_list_round(hi_wh[i], 2) for i in range(wave96_count)],
+            "dir":  [to_list_round(hi_dir[i], 0) for i in range(wave96_count)],
+            "per":  [to_list_round(hi_per[i], 1) for i in range(wave96_count)],
+            "hs1":  [to_list_round(hi_hs1[i], 2) for i in range(wave96_count)],
+            "dir1": [to_list_round(hi_dir1[i], 0) for i in range(wave96_count)],
+            "per1": [to_list_round(hi_per1[i], 1) for i in range(wave96_count)],
+            "hs2":  [to_list_round(hi_hs2[i], 2) for i in range(wave96_count)],
+            "dir2": [to_list_round(hi_dir2[i], 0) for i in range(wave96_count)],
+            "per2": [to_list_round(hi_per2[i], 1) for i in range(wave96_count)],
+            "built": built_iso, "source": "NOAA GFS-Wave 0.25°",
         })
         write_json("tilegrid-ca.json", {
-            "lats": ca_lats, "lons": ca_lons, "times": times_96,
-            "hs": [to_list_round(ca_wh_h[:, j], 2) for j in range(n_ca)],
-            "built": built_iso, "source": "NOAA GFS-Wave GRIB2",
+            "layout": "time", "step_h": 3,
+            "lats": ca_lats, "lons": ca_lons, "times": times_w96_3h,
+            "hs":   [to_list_round(ca_wh[i], 2) for i in range(wave96_count)],
+            "dir":  [to_list_round(ca_dir[i], 0) for i in range(wave96_count)],
+            "per":  [to_list_round(ca_per[i], 1) for i in range(wave96_count)],
+            "hs1":  [to_list_round(ca_hs1[i], 2) for i in range(wave96_count)],
+            "dir1": [to_list_round(ca_dir1[i], 0) for i in range(wave96_count)],
+            "per1": [to_list_round(ca_per1[i], 1) for i in range(wave96_count)],
+            "hs2":  [to_list_round(ca_hs2[i], 2) for i in range(wave96_count)],
+            "dir2": [to_list_round(ca_dir2[i], 0) for i in range(wave96_count)],
+            "per2": [to_list_round(ca_per2[i], 1) for i in range(wave96_count)],
+            "built": built_iso, "source": "NOAA GFS-Wave 0.25°",
         })
         hi_wind_obj = fetch_hires_hi_wind(session, cycle, workers=workers)
         if hi_wind_obj is None:
