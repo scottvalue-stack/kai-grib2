@@ -56,6 +56,12 @@ GLOBE_WIND_DAYS = 7
 HI_BOX = (17.0, 24.0, -162.0, -153.0, 0.25)
 CA_BOX = (32.0, 38.5, -125.5, -117.0, 0.25)
 
+# High-res Main Hawaiian Islands wind box (PacIOOS WRF 6 km primary, NOAA NBM 2.5 km fallback)
+# Generous offshore buffer around Kauai/Niihau through Big Island so feathering stays in deep ocean.
+HI_HR_BOX = (18.0, 23.2, -161.2, -154.0)
+WRF_HI_BASE = "https://pae-paha.pacioos.hawaii.edu/erddap/griddap/wrf_hi"
+NBM_S3_BASE = "https://noaa-nbm-grib2-pds.s3.amazonaws.com"
+
 # Forecast hours to download via byte-range requests (interpolated to hourly)
 WAVE_FHRS = list(range(0, 97, 3)) + list(range(102, 385, 6))  # 81 steps -> 384 h
 ATMOS_FHRS = list(range(0, 169, 3))                           # 57 steps -> 168 h
@@ -520,6 +526,344 @@ def slice_box(arr: np.ndarray, meta: dict[str, float],
     return sub.reshape(-1)
 
 
+
+
+# ---------- High-res Hawaii wind (PacIOOS WRF 6 km primary, NOAA NBM 2.5 km fallback) ----------
+
+def _parse_iso_utc(ts: str) -> datetime:
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def fetch_wrf_hi_wind(session: requests.Session, cycle: datetime, workers: int = 4) -> dict[str, Any] | None:
+    """
+    Pull PacIOOS WRF-ARW Hawaii (~6 km, 0.055 x 0.06 deg) 10 m Uwind/Vwind over
+    the Main Hawaiian Islands at 3-hourly steps out to 96 h.
+    Resolves island terrain shadows, channel acceleration, and Kauai lee vortices.
+    """
+    print("Fetching high-res Hawaii wind: PacIOOS WRF 6 km (wrf_hi)...", flush=True)
+    lat_min, lat_max, lon_min, lon_max = HI_HR_BOX
+
+    # 1. Fetch spatial axes & recent time axis so we use exact index bounds
+    r_ax = http_get_retry(
+        session,
+        f"{WRF_HI_BASE}.json?latitude%5B0:1:last%5D,longitude%5B0:1:last%5D",
+        timeout=30,
+        tries=2,
+    )
+    ax_j = r_ax.json()
+    ax_cols = ax_j["table"]["columnNames"]
+    li = ax_cols.index("latitude") if "latitude" in ax_cols else -1
+    oi = ax_cols.index("longitude") if "longitude" in ax_cols else -1
+    raw_lats = sorted({float(row[li]) for row in ax_j["table"]["rows"] if li >= 0 and row[li] is not None})
+    raw_lons = sorted({float(row[oi]) for row in ax_j["table"]["rows"] if oi >= 0 and row[oi] is not None})
+    if len(raw_lats) < 20 or len(raw_lons) < 20:
+        raise RuntimeError("wrf_hi axes incomplete")
+
+    # Normalize longitude convention (ERDDAP wrf_hi uses -164.47..-151.75, guard for 0..360 too)
+    lon_360 = raw_lons[0] > 0.0
+    q_lon_min = (lon_min + 360.0) if lon_360 else lon_min
+    q_lon_max = (lon_max + 360.0) if lon_360 else lon_max
+
+    lat_idxs = [i for i, la in enumerate(raw_lats) if lat_min - 0.03 <= la <= lat_max + 0.03]
+    lon_idxs = [i for i, lo in enumerate(raw_lons) if q_lon_min - 0.03 <= lo <= q_lon_max + 0.03]
+    if len(lat_idxs) < 20 or len(lon_idxs) < 20:
+        raise RuntimeError("wrf_hi box outside dataset extent")
+    i0, i1 = lat_idxs[0], lat_idxs[-1]
+    j0, j1 = lon_idxs[0], lon_idxs[-1]
+    sub_lats = [round(raw_lats[i], 4) for i in range(i0, i1 + 1)]
+    sub_lons = [round(((raw_lons[j] + 540.0) % 360.0) - 180.0, 4) for j in range(j0, j1 + 1)]
+    n_lat, n_lon = len(sub_lats), len(sub_lons)
+    n_cells = n_lat * n_lon
+
+    r_t = http_get_retry(
+        session,
+        f"{WRF_HI_BASE}.json?time%5Blast-240:1:last%5D",
+        timeout=30,
+        tries=2,
+    )
+    t_j = r_t.json()
+    t_col = t_j["table"]["columnNames"].index("time")
+    avail_times: list[tuple[datetime, str]] = []
+    for row in t_j["table"]["rows"]:
+        if row[t_col]:
+            dt = _parse_iso_utc(str(row[t_col]))
+            avail_times.append((dt, dt.strftime("%Y-%m-%dT%H:%M:%SZ")))
+    avail_times.sort(key=lambda x: x[0])
+    if not avail_times:
+        raise RuntimeError("wrf_hi time axis empty")
+
+    # Ensure the run is fresh (reaches at least 36h past now)
+    now_utc = datetime.now(timezone.utc)
+    if avail_times[-1][0] < now_utc + timedelta(hours=36):
+        raise RuntimeError(f"wrf_hi run outdated (ends {avail_times[-1][1]})")
+
+    # Select 3-hourly timestamps from cycle through cycle + 96h
+    t_start = cycle - timedelta(hours=1)
+    t_end = cycle + timedelta(hours=97)
+    picked: list[tuple[datetime, str]] = []
+    seen_h: set[str] = set()
+    for dt, iso in avail_times:
+        if dt < t_start or dt > t_end:
+            continue
+        if dt.hour % 3 != 0 or dt.minute != 0:
+            continue
+        hk = dt.strftime("%Y-%m-%dT%H:00")
+        if hk not in seen_h:
+            seen_h.add(hk)
+            picked.append((dt, iso))
+    if len(picked) < 16:
+        raise RuntimeError(f"wrf_hi only had {len(picked)} 3-hourly steps in window")
+
+    # 2. Fetch each 3-hourly slice via compact headerless CSV (.csv0)
+    def fetch_slice(idx: int, iso: str) -> tuple[int, list[float | None], list[float | None]]:
+        s = make_session()
+        dim = f"%5B({iso})%5D%5B{i0}:1:{i1}%5D%5B{j0}:1:{j1}%5D"
+        url = f"{WRF_HI_BASE}.csv0?Uwind{dim},Vwind{dim}"
+        resp = http_get_retry(s, url, timeout=45, tries=2)
+        ws_arr = np.full(n_cells, np.nan, dtype=np.float32)
+        wd_arr = np.full(n_cells, np.nan, dtype=np.float32)
+        # Rows arrive in canonical (latitude, longitude) order
+        pos = 0
+        for line in resp.text.splitlines():
+            if not line:
+                continue
+            parts = line.split(",")
+            if len(parts) < 5:
+                continue
+            if pos >= n_cells:
+                break
+            u_s, v_s = parts[3], parts[4]
+            if u_s != "NaN" and v_s != "NaN" and u_s != "" and v_s != "":
+                try:
+                    u = float(u_s)
+                    v = float(v_s)
+                    if not (math.isnan(u) or math.isnan(v)):
+                        ws_arr[pos] = math.hypot(u, v) * MS_TO_KN
+                        wd_arr[pos] = (math.degrees(math.atan2(-u, -v)) + 360.0) % 360.0
+                except ValueError:
+                    pass
+            pos += 1
+        if pos < int(n_cells * 0.9):
+            raise RuntimeError(f"wrf_hi slice {iso} short ({pos}/{n_cells})")
+        return idx, to_list_round(ws_arr, 1), to_list_round(wd_arr, 0)
+
+    n_steps = len(picked)
+    ws_steps: list[list[float | None] | None] = [None] * n_steps
+    wd_steps: list[list[float | None] | None] = [None] * n_steps
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(fetch_slice, idx, iso) for idx, (_, iso) in enumerate(picked)]
+        done = 0
+        for fut in as_completed(futs):
+            idx, ws_l, wd_l = fut.result()
+            ws_steps[idx] = ws_l
+            wd_steps[idx] = wd_l
+            done += 1
+            if done % 10 == 0 or done == n_steps:
+                print(f"  PacIOOS WRF 6 km: {done}/{n_steps} steps", flush=True)
+
+    times_out = [dt.strftime("%Y-%m-%dT%H:00") for dt, _ in picked]
+    print(f"  PacIOOS WRF 6 km ready: {n_lat}x{n_lon} ({n_cells} pts), {n_steps} 3-hourly steps", flush=True)
+    return {
+        "layout": "time",
+        "step_h": 3,
+        "lats": sub_lats,
+        "lons": sub_lons,
+        "times": times_out,
+        "ws": ws_steps,
+        "wd": wd_steps,
+        "built": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "source": "PacIOOS WRF 6 km",
+    }
+
+
+def _nbm_hi_url(cycle: datetime, fhr: int) -> str:
+    ymd = cycle.strftime("%Y%m%d")
+    hh = cycle.strftime("%H")
+    return f"{NBM_S3_BASE}/blend.{ymd}/{hh}/core/blend.t{hh}z.core.f{fhr:03d}.hi.grib2"
+
+
+def _find_latest_nbm_hi_cycle(session: requests.Session, max_back: int = 8) -> datetime:
+    now = datetime.now(timezone.utc)
+    cand = (now - timedelta(hours=2)).replace(minute=0, second=0, microsecond=0)
+    # Prefer 3-hourly synoptic cycles (00, 03, 06, ...) so f003..f096 align on 3h boundaries
+    cand = cand.replace(hour=(cand.hour // 3) * 3)
+    for _ in range(max_back):
+        try:
+            r1 = session.head(_nbm_hi_url(cand, 3) + ".idx", timeout=15)
+            r2 = session.head(_nbm_hi_url(cand, 96) + ".idx", timeout=15)
+            if r1.status_code == 200 and r2.status_code == 200:
+                return cand
+        except requests.RequestException:
+            pass
+        cand -= timedelta(hours=3)
+    raise RuntimeError("No complete NOAA NBM Hawaii cycle found")
+
+
+def _decode_nbm_values(raw_bytes: bytes, want_subs: set[int], with_coords: bool = False) -> dict[int, tuple[np.ndarray, np.ndarray | None, np.ndarray | None]]:
+    if eccodes is None:
+        raise RuntimeError("eccodes required for NBM decoding")
+    eccodes.codes_grib_multi_support_on()
+    out: dict[int, tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = {}
+    with tempfile.TemporaryFile() as tf:
+        tf.write(raw_bytes)
+        tf.seek(0)
+        sub = 0
+        while True:
+            gid = eccodes.codes_grib_new_from_file(tf)
+            if gid is None:
+                break
+            try:
+                if sub in want_subs:
+                    miss = float(eccodes.codes_get(gid, "missingValue"))
+                    vals = eccodes.codes_get_values(gid).astype(np.float32, copy=False).copy()
+                    mask = np.isclose(vals, miss, rtol=1e-5, atol=1e-5) | (np.abs(vals) > 1e10)
+                    vals[mask] = np.nan
+                    lats_1d = None
+                    lons_1d = None
+                    if with_coords:
+                        lats_1d = eccodes.codes_get_array(gid, "latitudes").astype(np.float64)
+                        lons_1d = eccodes.codes_get_array(gid, "longitudes").astype(np.float64)
+                    out[sub] = (vals, lats_1d, lons_1d)
+            finally:
+                eccodes.codes_release(gid)
+            sub += 1
+            if len(out) == len(want_subs):
+                break
+    return out
+
+
+def _fetch_nbm_step(session: requests.Session, url: str, with_coords: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    idx_resp = http_get_retry(session, url + ".idx", timeout=25)
+    entries = parse_idx(idx_resp.text)
+    wanted = {"wind": ":WIND:10 m above ground:", "wdir": ":WDIR:10 m above ground:"}
+    matched: dict[str, dict[str, Any]] = {}
+    for key, token in wanted.items():
+        for e in entries:
+            if token in e["desc"]:
+                matched[key] = e
+                break
+    if "wind" not in matched or "wdir" not in matched:
+        raise RuntimeError(f"NBM missing WIND/WDIR in {url}")
+
+    ranges: dict[tuple[int, int | None], list[tuple[str, int]]] = {}
+    for key, e in matched.items():
+        ranges.setdefault((e["start"], e["end"]), []).append((key, e["sub_idx"]))
+
+    got: dict[str, np.ndarray] = {}
+    lats_out, lons_out = None, None
+    for (start, end), items in ranges.items():
+        hdr = {"Range": f"bytes={start}-{end}" if end is not None else f"bytes={start}-"}
+        resp = http_get_retry(session, url, headers=hdr, timeout=45)
+        dec = _decode_nbm_values(resp.content, {sub for _, sub in items}, with_coords=(with_coords and lats_out is None))
+        for key, sub in items:
+            if sub in dec:
+                vals, la, lo = dec[sub]
+                got[key] = vals
+                if la is not None and lats_out is None:
+                    lats_out, lons_out = la, lo
+    return got["wind"], got["wdir"], lats_out, lons_out
+
+
+def fetch_nbm_hi_wind(session: requests.Session, workers: int = 6) -> dict[str, Any]:
+    """
+    Fallback high-res Hawaii wind from NOAA National Blend of Models (NBM 2.5 km)
+    on AWS Open Data, resampled onto a regular 0.05 deg (~5.5 km) grid over the
+    Main Hawaiian Islands at 3-hourly steps out to 96 h.
+    """
+    print("Fetching fallback high-res Hawaii wind: NOAA NBM 2.5 km (AWS S3)...", flush=True)
+    nbm_cycle = _find_latest_nbm_hi_cycle(session)
+    print(f"  Using NBM cycle: {nbm_cycle.strftime('%Y-%m-%d %H:%MZ')}", flush=True)
+    fhrs = [1] + list(range(3, 97, 3))  # f001 + 3-hourly through f096
+
+    # Target regular grid (0.05 deg ~ 5.5 km)
+    lat_min, lat_max, lon_min, lon_max = HI_HR_BOX
+    t_lats, t_lons = box_axes((lat_min, lat_max, lon_min, lon_max, 0.05))
+    n_lat, n_lon = len(t_lats), len(t_lons)
+
+    # First step with native Mercator lat/lon coordinates to build nearest-cell map
+    w0, d0, src_lats, src_lons = _fetch_nbm_step(session, _nbm_hi_url(nbm_cycle, fhrs[0]), with_coords=True)
+    if src_lats is None or src_lons is None:
+        raise RuntimeError("NBM f001 missing coordinates")
+    src_lons_w = ((src_lons + 540.0) % 360.0) - 180.0
+
+    # Restrict candidate NBM points to our bounding box + small margin for fast vectorized NN
+    in_box = (
+        (src_lats >= lat_min - 0.2) & (src_lats <= lat_max + 0.2) &
+        (src_lons_w >= lon_min - 0.2) & (src_lons_w <= lon_max + 0.2)
+    )
+    cand_idx = np.nonzero(in_box)[0]
+    if len(cand_idx) < 500:
+        raise RuntimeError("NBM Hawaii grid did not overlap target box")
+    c_lat = src_lats[cand_idx]
+    c_lon = src_lons_w[cand_idx]
+
+    # Build nearest-neighbor index array (row-major n_lat * n_lon)
+    # Process row-by-row to keep peak memory tiny
+    nn_idx = np.empty(n_lat * n_lon, dtype=np.int32)
+    t_lons_np = np.asarray(t_lons, dtype=np.float64)
+    for r, la in enumerate(t_lats):
+        band = np.abs(c_lat - la) <= 0.12
+        b_idx = cand_idx[band]
+        b_la = c_lat[band]
+        b_lo = c_lon[band]
+        if len(b_idx) == 0:
+            b_idx, b_la, b_lo = cand_idx, c_lat, c_lon
+        d2 = (b_la[:, None] - la) ** 2 + (b_lo[:, None] - t_lons_np[None, :]) ** 2
+        best = np.argmin(d2, axis=0)
+        nn_idx[r * n_lon:(r + 1) * n_lon] = b_idx[best]
+
+    n_steps = len(fhrs)
+    ws_steps: list[list[float | None] | None] = [None] * n_steps
+    wd_steps: list[list[float | None] | None] = [None] * n_steps
+    ws_steps[0] = to_list_round(w0[nn_idx] * MS_TO_KN, 1)
+    wd_steps[0] = to_list_round(d0[nn_idx], 0)
+
+    def nbm_worker(idx: int, fh: int) -> tuple[int, list[float | None], list[float | None]]:
+        s = make_session()
+        w, d, _, _ = _fetch_nbm_step(s, _nbm_hi_url(nbm_cycle, fh), with_coords=False)
+        return idx, to_list_round(w[nn_idx] * MS_TO_KN, 1), to_list_round(d[nn_idx], 0)
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(nbm_worker, i, fh) for i, fh in enumerate(fhrs) if i > 0]
+        done = 1
+        for fut in as_completed(futs):
+            idx, ws_l, wd_l = fut.result()
+            ws_steps[idx] = ws_l
+            wd_steps[idx] = wd_l
+            done += 1
+            if done % 10 == 0 or done == n_steps:
+                print(f"  NOAA NBM 2.5 km: {done}/{n_steps} steps", flush=True)
+
+    times_out = [(nbm_cycle + timedelta(hours=fh)).strftime("%Y-%m-%dT%H:00") for fh in fhrs]
+    print(f"  NOAA NBM 2.5 km ready: {n_lat}x{n_lon}, {n_steps} steps", flush=True)
+    return {
+        "layout": "time",
+        "step_h": 3,
+        "lats": t_lats,
+        "lons": t_lons,
+        "times": times_out,
+        "ws": ws_steps,
+        "wd": wd_steps,
+        "built": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "source": "NOAA NBM 2.5 km",
+    }
+
+
+def fetch_hires_hi_wind(session: requests.Session, cycle: datetime, workers: int = 4) -> dict[str, Any] | None:
+    try:
+        return fetch_wrf_hi_wind(session, cycle, workers=min(4, workers))
+    except Exception as e:
+        print(f"  PacIOOS WRF 6 km unavailable ({e}); trying NOAA NBM 2.5 km fallback...", flush=True)
+    try:
+        return fetch_nbm_hi_wind(session, workers=min(6, workers))
+    except Exception as e:
+        print(f"  NOAA NBM 2.5 km unavailable ({e}); falling back to GFS 0.25 deg.", flush=True)
+    return None
+
 # ---------- Main pipeline ----------
 
 def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) -> dict[str, Any]:
@@ -767,12 +1111,15 @@ def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) 
             "hs": [to_list_round(ca_wh_h[:, j], 2) for j in range(n_ca)],
             "built": built_iso, "source": "NOAA GFS-Wave GRIB2",
         })
-        write_json("windgrid.json", {
-            "lats": hi_lats, "lons": hi_lons, "times": times_96,
-            "ws": [to_list_round(hi_ws_h[:, j], 1) for j in range(n_hi)],
-            "wd": [to_list_round(hi_wd_h[:, j], 0) for j in range(n_hi)],
-            "built": built_iso, "source": "NOAA GFS GRIB2",
-        })
+        hi_wind_obj = fetch_hires_hi_wind(session, cycle, workers=workers)
+        if hi_wind_obj is None:
+            hi_wind_obj = {
+                "lats": hi_lats, "lons": hi_lons, "times": times_96,
+                "ws": [to_list_round(hi_ws_h[:, j], 1) for j in range(n_hi)],
+                "wd": [to_list_round(hi_wd_h[:, j], 0) for j in range(n_hi)],
+                "built": built_iso, "source": "NOAA GFS 0.25°",
+            }
+        write_json("windgrid.json", hi_wind_obj)
         write_json("windgrid-ca.json", {
             "lats": ca_lats, "lons": ca_lons, "times": times_96,
             "ws": [to_list_round(ca_ws_h[:, j], 1) for j in range(n_ca)],
@@ -818,6 +1165,8 @@ def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) 
             "files": file_count + 1,
             "spots": n_sp,
             "hi_grid": f"{len(hi_lats)}x{len(hi_lons)} (0.25 deg, 96h)",
+            "hi_wind_source": hi_wind_obj.get("source", "NOAA GFS 0.25°"),
+            "hi_wind_grid": f"{len(hi_wind_obj['lats'])}x{len(hi_wind_obj['lons'])} ({len(hi_wind_obj['times'])} steps)",
             "ca_grid": f"{len(ca_lats)}x{len(ca_lons)} (0.25 deg, 96h)",
             "globe_grid": f"{PAC_ROWS}x{PAC_COLS} (96h wave / 168h wind+pressure)",
         }
