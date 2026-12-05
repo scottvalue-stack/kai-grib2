@@ -1,0 +1,37 @@
+name: Update Kai NOAA GRIB2 Caches
+
+on:
+  schedule:
+    # NOAA GFS + GFS-Wave publish 4x/day (00, 06, 12, 18Z), completing ~3.5-4h later
+    - cron: "30 4,10,16,22 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: kai-grib2-update
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ecCodes native library and Python dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libeccodes0
+          pip install --quiet -r requirements.txt
+
+      - name: Fetch NOAA GRIB2 fields and push bundle to Hostinger
+        env:
+          KAI_SITE_URL: https://hawaiisurfreport.site
+          KAI_PUSH_TOKEN: ${{ secrets.KAI_PUSH_TOKEN }}
+        run: python fetch_grib.py
