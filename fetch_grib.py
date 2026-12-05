@@ -636,6 +636,8 @@ def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) 
     g_v10 = np.full((n_af, n_g), np.nan, dtype=np.float32)
     hi_u10 = np.full((atm96_count, n_hi), np.nan, dtype=np.float32)
     hi_v10 = np.full((atm96_count, n_hi), np.nan, dtype=np.float32)
+    ca_u10 = np.full((atm96_count, n_ca), np.nan, dtype=np.float32)
+    ca_v10 = np.full((atm96_count, n_ca), np.nan, dtype=np.float32)
 
     def store_atm(idx: int, fh: int, fields: dict[str, np.ndarray]) -> None:
         if "prmsl" in fields:
@@ -646,6 +648,8 @@ def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) 
             if fh <= 96:
                 hi_u10[idx] = slice_box(fields["u10"], a_meta, hi_lats, hi_lons)
                 hi_v10[idx] = slice_box(fields["v10"], a_meta, hi_lats, hi_lons)
+                ca_u10[idx] = slice_box(fields["u10"], a_meta, ca_lats, ca_lons)
+                ca_v10[idx] = slice_box(fields["v10"], a_meta, ca_lats, ca_lons)
 
     store_atm(0, 0, f0_atm)
 
@@ -697,6 +701,11 @@ def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) 
     hi_u_h = interp_scalar_hourly(fhrs_a96, hi_u10, hrs_96)
     hi_v_h = interp_scalar_hourly(fhrs_a96, hi_v10, hrs_96)
     hi_ws_h = np.hypot(hi_u_h, hi_v_h) * MS_TO_KN
+    hi_wd_h = (np.rad2deg(np.arctan2(-hi_u_h, -hi_v_h)) + 360.0) % 360.0
+    ca_u_h = interp_scalar_hourly(fhrs_a96, ca_u10, hrs_96)
+    ca_v_h = interp_scalar_hourly(fhrs_a96, ca_v10, hrs_96)
+    ca_ws_h = np.hypot(ca_u_h, ca_v_h) * MS_TO_KN
+    ca_wd_h = (np.rad2deg(np.arctan2(-ca_u_h, -ca_v_h)) + 360.0) % 360.0
 
     # Spots marine (384 h)
     sp_h: dict[str, np.ndarray] = {}
@@ -761,6 +770,13 @@ def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) 
         write_json("windgrid.json", {
             "lats": hi_lats, "lons": hi_lons, "times": times_96,
             "ws": [to_list_round(hi_ws_h[:, j], 1) for j in range(n_hi)],
+            "wd": [to_list_round(hi_wd_h[:, j], 0) for j in range(n_hi)],
+            "built": built_iso, "source": "NOAA GFS GRIB2",
+        })
+        write_json("windgrid-ca.json", {
+            "lats": ca_lats, "lons": ca_lons, "times": times_96,
+            "ws": [to_list_round(ca_ws_h[:, j], 1) for j in range(n_ca)],
+            "wd": [to_list_round(ca_wd_h[:, j], 0) for j in range(n_ca)],
             "built": built_iso, "source": "NOAA GFS GRIB2",
         })
 
