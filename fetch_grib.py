@@ -356,6 +356,12 @@ def decode_grib_range(raw_bytes: bytes, want_subs: set[int]) -> dict[int, tuple[
                     miss = float(eccodes.codes_get(gid, "missingValue"))
                     vals = eccodes.codes_get_values(gid).astype(np.float32, copy=False)
                     arr = vals.reshape(nj, ni).copy()
+                    try:
+                        alt_scan = int(eccodes.codes_get(gid, "alternativeRowScanning"))
+                    except Exception:
+                        alt_scan = 0
+                    if alt_scan == 1 and nj >= 2:
+                        arr[1::2, :] = arr[1::2, ::-1]
                     # Mask GRIB missingValue & sentinel fill values
                     mask = np.isclose(arr, miss, rtol=1e-5, atol=1e-5) | (np.abs(arr) > 1e10)
                     arr[mask] = np.nan
@@ -703,11 +709,26 @@ def _find_latest_nbm_hi_cycle(session: requests.Session, max_back: int = 8) -> d
     raise RuntimeError("No complete NOAA NBM Hawaii cycle found")
 
 
-def _decode_nbm_values(raw_bytes: bytes, want_subs: set[int], with_coords: bool = False) -> dict[int, tuple[np.ndarray, np.ndarray | None, np.ndarray | None]]:
+def _unsnake_2d(arr: np.ndarray, alt_scan: int) -> np.ndarray:
+    """Undo GRIB2 boustrophedon (alternativeRowScanning=1, e.g. scanningMode=80) row reversal."""
+    if alt_scan == 1 and arr.ndim == 2 and arr.shape[0] >= 2:
+        arr = arr.copy()
+        arr[1::2, :] = arr[1::2, ::-1]
+    return arr
+
+
+def _decode_nbm_values(
+    raw_bytes: bytes, want_subs: set[int], with_coords: bool = False
+) -> dict[int, tuple[np.ndarray, np.ndarray | None, np.ndarray | None, dict[str, Any]]]:
+    """
+    Decode NBM GRIB2 sub-messages into canonical 2D (Nj, Ni) arrays with
+    alternativeRowScanning (boustrophedon / snake scan, scanningMode=80) undone
+    so values and coordinates always share consistent West-to-East row order.
+    """
     if eccodes is None:
         raise RuntimeError("eccodes required for NBM decoding")
     eccodes.codes_grib_multi_support_on()
-    out: dict[int, tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = {}
+    out: dict[int, tuple[np.ndarray, np.ndarray | None, np.ndarray | None, dict[str, Any]]] = {}
     with tempfile.TemporaryFile() as tf:
         tf.write(raw_bytes)
         tf.seek(0)
@@ -718,16 +739,49 @@ def _decode_nbm_values(raw_bytes: bytes, want_subs: set[int], with_coords: bool 
                 break
             try:
                 if sub in want_subs:
+                    ni = int(eccodes.codes_get(gid, "Ni"))
+                    nj = int(eccodes.codes_get(gid, "Nj"))
+                    try:
+                        sm = int(eccodes.codes_get(gid, "scanningMode"))
+                    except Exception:
+                        sm = 0
+                    try:
+                        alt_scan = int(eccodes.codes_get(gid, "alternativeRowScanning"))
+                    except Exception:
+                        alt_scan = 1 if (sm & 16) else 0
                     miss = float(eccodes.codes_get(gid, "missingValue"))
                     vals = eccodes.codes_get_values(gid).astype(np.float32, copy=False).copy()
                     mask = np.isclose(vals, miss, rtol=1e-5, atol=1e-5) | (np.abs(vals) > 1e10)
                     vals[mask] = np.nan
-                    lats_1d = None
-                    lons_1d = None
+                    vals_2d = vals.reshape(nj, ni)
+                    if alt_scan == 1:
+                        vals_2d = _unsnake_2d(vals_2d, 1)
+
+                    lats_2d = None
+                    lons_2d = None
+                    coords_snaked = False
                     if with_coords:
-                        lats_1d = eccodes.codes_get_array(gid, "latitudes").astype(np.float64)
-                        lons_1d = eccodes.codes_get_array(gid, "longitudes").astype(np.float64)
-                    out[sub] = (vals, lats_1d, lons_1d)
+                        lats_2d = eccodes.codes_get_array(gid, "latitudes").astype(np.float64).reshape(nj, ni)
+                        lons_2d = eccodes.codes_get_array(gid, "longitudes").astype(np.float64).reshape(nj, ni)
+                        lons_w = ((lons_2d + 540.0) % 360.0) - 180.0
+                        # ecCodes' Mercator geoiterator returns non-snaked W->E rows even when
+                        # scanningMode=80 snakes the data values; check row direction explicitly
+                        # so we stay aligned on both current and future ecCodes versions.
+                        if alt_scan == 1 and nj >= 2 and ni >= 2:
+                            r0_dir = float(lons_w[0, -1] - lons_w[0, 0])
+                            r1_dir = float(lons_w[1, -1] - lons_w[1, 0])
+                            if r0_dir * r1_dir < 0.0:
+                                coords_snaked = True
+                                lats_2d = _unsnake_2d(lats_2d, 1)
+                                lons_2d = _unsnake_2d(lons_2d, 1)
+
+                    meta = {
+                        "ni": ni, "nj": nj,
+                        "scanningMode": sm,
+                        "alt_scan": alt_scan,
+                        "coords_snaked": coords_snaked,
+                    }
+                    out[sub] = (vals_2d, lats_2d, lons_2d, meta)
             finally:
                 eccodes.codes_release(gid)
             sub += 1
@@ -736,14 +790,17 @@ def _decode_nbm_values(raw_bytes: bytes, want_subs: set[int], with_coords: bool 
     return out
 
 
-def _fetch_nbm_step(session: requests.Session, url: str, with_coords: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+def _fetch_nbm_step(
+    session: requests.Session, url: str, with_coords: bool = False
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, dict[str, Any]]:
     idx_resp = http_get_retry(session, url + ".idx", timeout=25)
     entries = parse_idx(idx_resp.text)
     wanted = {"wind": ":WIND:10 m above ground:", "wdir": ":WDIR:10 m above ground:"}
     matched: dict[str, dict[str, Any]] = {}
     for key, token in wanted.items():
         for e in entries:
-            if token in e["desc"]:
+            desc = e["desc"]
+            if token in desc and ":std dev:" not in desc and ":prob " not in desc:
                 matched[key] = e
                 break
     if "wind" not in matched or "wdir" not in matched:
@@ -755,17 +812,130 @@ def _fetch_nbm_step(session: requests.Session, url: str, with_coords: bool = Fal
 
     got: dict[str, np.ndarray] = {}
     lats_out, lons_out = None, None
+    meta_out: dict[str, Any] = {}
     for (start, end), items in ranges.items():
         hdr = {"Range": f"bytes={start}-{end}" if end is not None else f"bytes={start}-"}
         resp = http_get_retry(session, url, headers=hdr, timeout=45)
         dec = _decode_nbm_values(resp.content, {sub for _, sub in items}, with_coords=(with_coords and lats_out is None))
         for key, sub in items:
             if sub in dec:
-                vals, la, lo = dec[sub]
+                vals, la, lo, meta = dec[sub]
                 got[key] = vals
+                if not meta_out:
+                    meta_out = meta
                 if la is not None and lats_out is None:
                     lats_out, lons_out = la, lo
-    return got["wind"], got["wdir"], lats_out, lons_out
+                    meta_out = meta
+    return got["wind"], got["wdir"], lats_out, lons_out, meta_out
+
+
+def _build_nbm_resampler(
+    lats_2d: np.ndarray, lons_2d: np.ndarray, t_lats: list[float], t_lons: list[float]
+):
+    """
+    Build a fast resampler from canonical (Nj, Ni) NBM grids to target (t_lats, t_lons).
+    Uses bilinear (u, v) vector interpolation on rectilinear Mercator grids (eliminates
+    aliasing and 359->0 deg wrap glitches), with automatic nearest-neighbor fallback.
+    """
+    lons_w_2d = ((lons_2d + 540.0) % 360.0) - 180.0
+    t_lat_np = np.asarray(t_lats, dtype=np.float64)
+    t_lon_np = np.asarray(t_lons, dtype=np.float64)
+
+    is_rect = (
+        float(np.max(np.abs(lats_2d - lats_2d[:, :1]))) < 1e-3
+        and float(np.max(np.abs(lons_w_2d - lons_w_2d[:1, :]))) < 1e-3
+    )
+
+    if is_rect:
+        row_lats = lats_2d[:, 0].copy()
+        col_lons = lons_w_2d[0, :].copy()
+        flip_j = bool(row_lats[0] > row_lats[-1])
+        flip_i = bool(col_lons[0] > col_lons[-1])
+        if flip_j:
+            row_lats = row_lats[::-1]
+        if flip_i:
+            col_lons = col_lons[::-1]
+
+        nj, ni = len(row_lats), len(col_lons)
+        r1 = np.clip(np.searchsorted(row_lats, t_lat_np, side="right"), 1, nj - 1)
+        r0 = r1 - 1
+        fy = np.clip((t_lat_np - row_lats[r0]) / np.maximum(1e-9, row_lats[r1] - row_lats[r0]), 0.0, 1.0)
+
+        c1 = np.clip(np.searchsorted(col_lons, t_lon_np, side="right"), 1, ni - 1)
+        c0 = c1 - 1
+        fx = np.clip((t_lon_np - col_lons[c0]) / np.maximum(1e-9, col_lons[c1] - col_lons[c0]), 0.0, 1.0)
+
+        w00 = ((1.0 - fy)[:, None] * (1.0 - fx)[None, :]).astype(np.float32)
+        w01 = ((1.0 - fy)[:, None] * fx[None, :]).astype(np.float32)
+        w10 = (fy[:, None] * (1.0 - fx)[None, :]).astype(np.float32)
+        w11 = (fy[:, None] * fx[None, :]).astype(np.float32)
+        R0, C0 = np.ix_(r0, c0)
+        R0b, C1 = np.ix_(r0, c1)
+        R1, C0b = np.ix_(r1, c0)
+        R1b, C1b = np.ix_(r1, c1)
+
+        def resample_bilinear(w_2d: np.ndarray, d_2d: np.ndarray) -> tuple[list[float | None], list[float | None]]:
+            w = w_2d[::-1, :] if flip_j else w_2d
+            d = d_2d[::-1, :] if flip_j else d_2d
+            if flip_i:
+                w = w[:, ::-1]
+                d = d[:, ::-1]
+            rad = np.deg2rad(d)
+            u = -w * np.sin(rad)
+            v = -w * np.cos(rad)
+            u_acc = np.zeros(w00.shape, dtype=np.float32)
+            v_acc = np.zeros(w00.shape, dtype=np.float32)
+            wt_sum = np.zeros(w00.shape, dtype=np.float32)
+            for rr, cc, wt in ((R0, C0, w00), (R0b, C1, w01), (R1, C0b, w10), (R1b, C1b, w11)):
+                uc = u[rr, cc]
+                vc = v[rr, cc]
+                ok = ~np.isnan(uc) & ~np.isnan(vc)
+                w_ok = np.where(ok, wt, 0.0)
+                u_acc += np.where(ok, uc * wt, 0.0)
+                v_acc += np.where(ok, vc * wt, 0.0)
+                wt_sum += w_ok
+            valid = wt_sum > 0.25
+            u_out = np.where(valid, u_acc / np.maximum(1e-6, wt_sum), np.nan)
+            v_out = np.where(valid, v_acc / np.maximum(1e-6, wt_sum), np.nan)
+            ws_kn = np.hypot(u_out, v_out) * MS_TO_KN
+            wd_deg = (np.rad2deg(np.arctan2(-u_out, -v_out)) + 360.0) % 360.0
+            return to_list_round(ws_kn.reshape(-1), 1), to_list_round(wd_deg.reshape(-1), 0)
+
+        return resample_bilinear, "bilinear-uv"
+
+    # Non-rectilinear fallback: nearest neighbor on canonical flattened grid
+    src_lats = lats_2d.reshape(-1)
+    src_lons_w = lons_w_2d.reshape(-1)
+    lat_min, lat_max = float(t_lat_np[0]), float(t_lat_np[-1])
+    lon_min, lon_max = float(t_lon_np[0]), float(t_lon_np[-1])
+    in_box = (
+        (src_lats >= lat_min - 0.2) & (src_lats <= lat_max + 0.2) &
+        (src_lons_w >= lon_min - 0.2) & (src_lons_w <= lon_max + 0.2)
+    )
+    cand_idx = np.nonzero(in_box)[0]
+    if len(cand_idx) < 500:
+        raise RuntimeError("NBM Hawaii grid did not overlap target box")
+    c_lat = src_lats[cand_idx]
+    c_lon = src_lons_w[cand_idx]
+    n_lat, n_lon = len(t_lats), len(t_lons)
+    nn_idx = np.empty(n_lat * n_lon, dtype=np.int32)
+    for r, la in enumerate(t_lats):
+        band = np.abs(c_lat - la) <= 0.12
+        b_idx = cand_idx[band]
+        b_la = c_lat[band]
+        b_lo = c_lon[band]
+        if len(b_idx) == 0:
+            b_idx, b_la, b_lo = cand_idx, c_lat, c_lon
+        d2 = (b_la[:, None] - la) ** 2 + (b_lo[:, None] - t_lon_np[None, :]) ** 2
+        nn_idx[r * n_lon:(r + 1) * n_lon] = b_idx[np.argmin(d2, axis=0)]
+
+    def resample_nn(w_2d: np.ndarray, d_2d: np.ndarray) -> tuple[list[float | None], list[float | None]]:
+        return (
+            to_list_round(w_2d.reshape(-1)[nn_idx] * MS_TO_KN, 1),
+            to_list_round(d_2d.reshape(-1)[nn_idx], 0),
+        )
+
+    return resample_nn, "nearest"
 
 
 def fetch_nbm_hi_wind(session: requests.Session, workers: int = 6) -> dict[str, Any]:
@@ -784,48 +954,30 @@ def fetch_nbm_hi_wind(session: requests.Session, workers: int = 6) -> dict[str, 
     t_lats, t_lons = box_axes((lat_min, lat_max, lon_min, lon_max, 0.05))
     n_lat, n_lon = len(t_lats), len(t_lons)
 
-    # First step with native Mercator lat/lon coordinates to build nearest-cell map
-    w0, d0, src_lats, src_lons = _fetch_nbm_step(session, _nbm_hi_url(nbm_cycle, fhrs[0]), with_coords=True)
-    if src_lats is None or src_lons is None:
-        raise RuntimeError("NBM f001 missing coordinates")
-    src_lons_w = ((src_lons + 540.0) % 360.0) - 180.0
-
-    # Restrict candidate NBM points to our bounding box + small margin for fast vectorized NN
-    in_box = (
-        (src_lats >= lat_min - 0.2) & (src_lats <= lat_max + 0.2) &
-        (src_lons_w >= lon_min - 0.2) & (src_lons_w <= lon_max + 0.2)
+    # First step with native Mercator lat/lon coordinates to build resampler
+    w0, d0, src_lats_2d, src_lons_2d, meta0 = _fetch_nbm_step(
+        session, _nbm_hi_url(nbm_cycle, fhrs[0]), with_coords=True
     )
-    cand_idx = np.nonzero(in_box)[0]
-    if len(cand_idx) < 500:
-        raise RuntimeError("NBM Hawaii grid did not overlap target box")
-    c_lat = src_lats[cand_idx]
-    c_lon = src_lons_w[cand_idx]
-
-    # Build nearest-neighbor index array (row-major n_lat * n_lon)
-    # Process row-by-row to keep peak memory tiny
-    nn_idx = np.empty(n_lat * n_lon, dtype=np.int32)
-    t_lons_np = np.asarray(t_lons, dtype=np.float64)
-    for r, la in enumerate(t_lats):
-        band = np.abs(c_lat - la) <= 0.12
-        b_idx = cand_idx[band]
-        b_la = c_lat[band]
-        b_lo = c_lon[band]
-        if len(b_idx) == 0:
-            b_idx, b_la, b_lo = cand_idx, c_lat, c_lon
-        d2 = (b_la[:, None] - la) ** 2 + (b_lo[:, None] - t_lons_np[None, :]) ** 2
-        best = np.argmin(d2, axis=0)
-        nn_idx[r * n_lon:(r + 1) * n_lon] = b_idx[best]
+    if src_lats_2d is None or src_lons_2d is None:
+        raise RuntimeError("NBM f001 missing coordinates")
+    resample_fn, mode_name = _build_nbm_resampler(src_lats_2d, src_lons_2d, t_lats, t_lons)
+    print(
+        f"  NBM grid: {meta0.get('nj')}x{meta0.get('ni')} "
+        f"(scanningMode={meta0.get('scanningMode')}, alt_scan={meta0.get('alt_scan')}, "
+        f"coords_snaked={meta0.get('coords_snaked')}, resample={mode_name})",
+        flush=True,
+    )
 
     n_steps = len(fhrs)
     ws_steps: list[list[float | None] | None] = [None] * n_steps
     wd_steps: list[list[float | None] | None] = [None] * n_steps
-    ws_steps[0] = to_list_round(w0[nn_idx] * MS_TO_KN, 1)
-    wd_steps[0] = to_list_round(d0[nn_idx], 0)
+    ws_steps[0], wd_steps[0] = resample_fn(w0, d0)
 
     def nbm_worker(idx: int, fh: int) -> tuple[int, list[float | None], list[float | None]]:
         s = make_session()
-        w, d, _, _ = _fetch_nbm_step(s, _nbm_hi_url(nbm_cycle, fh), with_coords=False)
-        return idx, to_list_round(w[nn_idx] * MS_TO_KN, 1), to_list_round(d[nn_idx], 0)
+        w, d, _, _, _ = _fetch_nbm_step(s, _nbm_hi_url(nbm_cycle, fh), with_coords=False)
+        ws_l, wd_l = resample_fn(w, d)
+        return idx, ws_l, wd_l
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = [ex.submit(nbm_worker, i, fh) for i, fh in enumerate(fhrs) if i > 0]
