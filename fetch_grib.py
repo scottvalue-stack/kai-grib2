@@ -20,6 +20,7 @@ Produces:
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -30,6 +31,7 @@ import sys
 import tempfile
 import time
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -59,6 +61,7 @@ CA_BOX = (32.0, 38.5, -125.5, -117.0, 0.25)
 # High-res Main Hawaiian Islands wind box (PacIOOS WRF 6 km primary, NOAA NBM 2.5 km fallback)
 # Generous offshore buffer around Kauai/Niihau through Big Island so feathering stays in deep ocean.
 HI_HR_BOX = (18.0, 23.2, -161.2, -154.0)
+HI_SKY_BOX = (18.82, 22.36, -160.38, -154.72)
 WRF_HI_BASE = "https://pae-paha.pacioos.hawaii.edu/erddap/griddap/wrf_hi"
 NBM_S3_BASE = "https://noaa-nbm-grib2-pds.s3.amazonaws.com"
 
@@ -1016,6 +1019,271 @@ def fetch_hires_hi_wind(session: requests.Session, cycle: datetime, workers: int
         print(f"  NOAA NBM 2.5 km unavailable ({e}); falling back to GFS 0.25 deg.", flush=True)
     return None
 
+def _find_latest_nbm_hi_hourly_cycle(session: requests.Session, max_back: int = 8) -> datetime:
+    """Find the newest hourly NBM Hawaii cycle with f001..f018 available."""
+    now = datetime.now(timezone.utc)
+    cand = (now - timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+    for _ in range(max_back):
+        try:
+            r1 = session.head(_nbm_hi_url(cand, 1) + ".idx", timeout=15)
+            r2 = session.head(_nbm_hi_url(cand, 18) + ".idx", timeout=15)
+            if r1.status_code == 200 and r2.status_code == 200:
+                return cand
+        except requests.RequestException:
+            pass
+        cand -= timedelta(hours=1)
+    raise RuntimeError("No complete hourly NOAA NBM Hawaii cycle found for skygrid")
+
+
+def _build_nbm_scalar_resampler(
+    lats_2d: np.ndarray, lons_2d: np.ndarray, t_lats: list[float], t_lons: list[float]
+):
+    """Bilinear scalar resampler from canonical (Nj, Ni) NBM grid to regular (t_lats, t_lons)."""
+    lons_w_2d = ((lons_2d + 540.0) % 360.0) - 180.0
+    t_lat_np = np.asarray(t_lats, dtype=np.float64)
+    t_lon_np = np.asarray(t_lons, dtype=np.float64)
+
+    is_rect = (
+        float(np.max(np.abs(lats_2d - lats_2d[:, :1]))) < 1e-3
+        and float(np.max(np.abs(lons_w_2d - lons_w_2d[:1, :]))) < 1e-3
+    )
+
+    if is_rect:
+        row_lats = lats_2d[:, 0].copy()
+        col_lons = lons_w_2d[0, :].copy()
+        flip_j = bool(row_lats[0] > row_lats[-1])
+        flip_i = bool(col_lons[0] > col_lons[-1])
+        if flip_j:
+            row_lats = row_lats[::-1]
+        if flip_i:
+            col_lons = col_lons[::-1]
+
+        nj, ni = len(row_lats), len(col_lons)
+        r1 = np.clip(np.searchsorted(row_lats, t_lat_np, side="right"), 1, nj - 1)
+        r0 = r1 - 1
+        fy = np.clip((t_lat_np - row_lats[r0]) / np.maximum(1e-9, row_lats[r1] - row_lats[r0]), 0.0, 1.0)
+
+        c1 = np.clip(np.searchsorted(col_lons, t_lon_np, side="right"), 1, ni - 1)
+        c0 = c1 - 1
+        fx = np.clip((t_lon_np - col_lons[c0]) / np.maximum(1e-9, col_lons[c1] - col_lons[c0]), 0.0, 1.0)
+
+        w00 = ((1.0 - fy)[:, None] * (1.0 - fx)[None, :]).astype(np.float32)
+        w01 = ((1.0 - fy)[:, None] * fx[None, :]).astype(np.float32)
+        w10 = (fy[:, None] * (1.0 - fx)[None, :]).astype(np.float32)
+        w11 = (fy[:, None] * fx[None, :]).astype(np.float32)
+        R0, C0 = np.ix_(r0, c0)
+        R0b, C1 = np.ix_(r0, c1)
+        R1, C0b = np.ix_(r1, c0)
+        R1b, C1b = np.ix_(r1, c1)
+
+        def resample_scalar(arr_2d: np.ndarray) -> np.ndarray:
+            a = arr_2d[::-1, :] if flip_j else arr_2d
+            if flip_i:
+                a = a[:, ::-1]
+            acc = np.zeros(w00.shape, dtype=np.float32)
+            wt_sum = np.zeros(w00.shape, dtype=np.float32)
+            for rr, cc, wt in ((R0, C0, w00), (R0b, C1, w01), (R1, C0b, w10), (R1b, C1b, w11)):
+                v = a[rr, cc]
+                ok = ~np.isnan(v)
+                acc += np.where(ok, v * wt, 0.0)
+                wt_sum += np.where(ok, wt, 0.0)
+            return np.where(wt_sum > 0.25, acc / np.maximum(1e-6, wt_sum), np.nan).astype(np.float32)
+
+        return resample_scalar, "bilinear"
+
+    # Non-rectilinear nearest-neighbor fallback
+    src_lats = lats_2d.reshape(-1)
+    src_lons_w = lons_w_2d.reshape(-1)
+    lat_min, lat_max = float(t_lat_np[0]), float(t_lat_np[-1])
+    lon_min, lon_max = float(t_lon_np[0]), float(t_lon_np[-1])
+    in_box = (
+        (src_lats >= lat_min - 0.2) & (src_lats <= lat_max + 0.2) &
+        (src_lons_w >= lon_min - 0.2) & (src_lons_w <= lon_max + 0.2)
+    )
+    cand_idx = np.nonzero(in_box)[0]
+    c_lat = src_lats[cand_idx]
+    c_lon = src_lons_w[cand_idx]
+    n_lat, n_lon = len(t_lats), len(t_lons)
+    nn_idx = np.empty(n_lat * n_lon, dtype=np.int32)
+    for r, la in enumerate(t_lats):
+        band = np.abs(c_lat - la) <= 0.12
+        b_idx = cand_idx[band] if np.any(band) else cand_idx
+        b_la = c_lat[band] if np.any(band) else c_lat
+        b_lo = c_lon[band] if np.any(band) else c_lon
+        d2 = (b_la[:, None] - la) ** 2 + (b_lo[:, None] - t_lon_np[None, :]) ** 2
+        nn_idx[r * n_lon:(r + 1) * n_lon] = b_idx[np.argmin(d2, axis=0)]
+
+    def resample_nn(arr_2d: np.ndarray) -> np.ndarray:
+        return arr_2d.reshape(-1)[nn_idx].reshape(n_lat, n_lon).astype(np.float32)
+
+    return resample_nn, "nearest"
+
+
+def _pack_u8_zlib(arr: np.ndarray, scale: float, lo: float, hi: float) -> str:
+    """Quantize a float array into uint8 (255=NaN), zlib-compress, and base64-encode."""
+    flat = arr.reshape(-1)
+    valid = ~np.isnan(flat)
+    q = np.full(flat.shape, 255, dtype=np.uint8)
+    if np.any(valid):
+        vals = np.clip(np.rint(flat[valid] * scale), lo, hi).astype(np.uint8)
+        q[valid] = vals
+    return base64.b64encode(zlib.compress(q.tobytes(), level=6)).decode("ascii")
+
+
+def _fetch_nbm_sky_step(
+    session: requests.Session, url: str, with_coords: bool = False
+) -> tuple[dict[str, np.ndarray], np.ndarray | None, np.ndarray | None, dict[str, Any]]:
+    idx_resp = http_get_retry(session, url + ".idx", timeout=25)
+    entries = parse_idx(idx_resp.text)
+
+    matched: dict[str, dict[str, Any]] = {}
+    apcp_cands: list[tuple[int, dict[str, Any]]] = []
+    pop_cands: list[tuple[int, dict[str, Any]]] = []
+
+    for e in entries:
+        desc = e["desc"]
+        low = desc.lower()
+        is_std = ":std dev:" in low or "ens std dev" in low
+        is_prob = ":prob " in low
+
+        if "tcdc" not in matched and ":TCDC:" in desc and not is_std and not is_prob:
+            matched["tcdc"] = e
+        elif "tmp" not in matched and ":TMP:2 m above ground:" in desc and not is_std and not is_prob and "max" not in low and "min" not in low:
+            matched["tmp"] = e
+        elif "rh" not in matched and ":RH:2 m above ground:" in desc and not is_std and not is_prob and "max" not in low and "min" not in low:
+            matched["rh"] = e
+        elif "dpt" not in matched and ":DPT:2 m above ground:" in desc and not is_std and not is_prob:
+            matched["dpt"] = e
+        elif ":APCP:surface:" in desc and not is_std:
+            m_acc = re.search(r":(\d+)-(\d+)\s+hour acc fcst:", desc)
+            span = (int(m_acc.group(2)) - int(m_acc.group(1))) if m_acc else 1
+            if is_prob:
+                if "prob >0.254" in low or "prob >0.25" in low:
+                    pop_cands.append((span, e))
+            elif m_acc:
+                apcp_cands.append((span, e))
+
+    apcp_span = 1
+    if apcp_cands:
+        apcp_cands.sort(key=lambda x: x[0])
+        apcp_span, matched["apcp"] = apcp_cands[0]
+    if pop_cands:
+        pop_cands.sort(key=lambda x: x[0])
+        matched["pop"] = pop_cands[0][1]
+
+    if "tcdc" not in matched:
+        raise RuntimeError(f"NBM sky missing TCDC in {url}")
+
+    ranges: dict[tuple[int, int | None], list[tuple[str, int]]] = {}
+    for key, e in matched.items():
+        ranges.setdefault((e["start"], e["end"]), []).append((key, e["sub_idx"]))
+
+    got: dict[str, np.ndarray] = {}
+    lats_out, lons_out = None, None
+    meta_out: dict[str, Any] = {}
+    for (start, end), items in ranges.items():
+        hdr = {"Range": f"bytes={start}-{end}" if end is not None else f"bytes={start}-"}
+        resp = http_get_retry(session, url, headers=hdr, timeout=45)
+        dec = _decode_nbm_values(resp.content, {sub for _, sub in items}, with_coords=(with_coords and lats_out is None))
+        for key, sub in items:
+            if sub in dec:
+                vals, la, lo, meta = dec[sub]
+                if key == "apcp" and apcp_span > 1:
+                    vals = vals / float(apcp_span)
+                got[key] = vals
+                if not meta_out:
+                    meta_out = meta
+                if la is not None and lats_out is None:
+                    lats_out, lons_out = la, lo
+                    meta_out = meta
+    return got, lats_out, lons_out, meta_out
+
+
+def fetch_nbm_hi_sky(session: requests.Session, workers: int = 6) -> dict[str, Any]:
+    """
+    Build Hawaii 6-hour+ hourly sky forecast grid (skygrid.json) from NOAA NBM 2.5 km
+    on AWS Open Data (f001..f018, 18 hourly steps so +1h..+6h stays warm across 6h cron gaps).
+    Extracts TCDC (cloud %), APCP (1h rain mm), PoP (%), 2m TMP (F), and 2m RH (%).
+    """
+    print("Fetching Hawaii hourly sky forecast: NOAA NBM 2.5 km (f001..f018)...", flush=True)
+    nbm_cycle = _find_latest_nbm_hi_hourly_cycle(session)
+    print(f"  Using NBM hourly cycle: {nbm_cycle.strftime('%Y-%m-%d %H:%MZ')}", flush=True)
+    fhrs = list(range(1, 19))
+
+    lat_min, lat_max, lon_min, lon_max = HI_SKY_BOX
+    n_lat, n_lon = 90, 142
+    t_lats = [round(float(x), 4) for x in np.linspace(lat_min, lat_max, n_lat)]
+    t_lons = [round(float(x), 4) for x in np.linspace(lon_min, lon_max, n_lon)]
+
+    got0, src_lats_2d, src_lons_2d, meta0 = _fetch_nbm_sky_step(
+        session, _nbm_hi_url(nbm_cycle, fhrs[0]), with_coords=True
+    )
+    if src_lats_2d is None or src_lons_2d is None:
+        raise RuntimeError("NBM sky f001 missing coordinates")
+    resample_fn, mode_name = _build_nbm_scalar_resampler(src_lats_2d, src_lons_2d, t_lats, t_lons)
+    print(
+        f"  NBM sky grid: {meta0.get('nj')}x{meta0.get('ni')} -> {n_lat}x{n_lon} "
+        f"(scanningMode={meta0.get('scanningMode')}, alt_scan={meta0.get('alt_scan')}, "
+        f"fields={sorted(got0.keys())}, resample={mode_name})",
+        flush=True,
+    )
+
+    def pack_step(got: dict[str, np.ndarray]) -> dict[str, str]:
+        cld = resample_fn(got["tcdc"])
+        rain = resample_fn(got["apcp"]) if "apcp" in got else np.full((n_lat, n_lon), np.nan, dtype=np.float32)
+        pop = resample_fn(got["pop"]) if "pop" in got else np.full((n_lat, n_lon), np.nan, dtype=np.float32)
+        tmp_c = (resample_fn(got["tmp"]) - 273.15) if "tmp" in got else None
+        tmp_f = (tmp_c * 1.8 + 32.0) if tmp_c is not None else np.full((n_lat, n_lon), np.nan, dtype=np.float32)
+        if "rh" in got:
+            rh = resample_fn(got["rh"])
+        elif tmp_c is not None and "dpt" in got:
+            dpt_c = resample_fn(got["dpt"]) - 273.15
+            rh = 100.0 * np.exp((17.625 * dpt_c) / (243.04 + dpt_c) - (17.625 * tmp_c) / (243.04 + tmp_c))
+        else:
+            rh = np.full((n_lat, n_lon), np.nan, dtype=np.float32)
+        return {
+            "cld": _pack_u8_zlib(cld, 1.0, 0, 100),
+            "rain10": _pack_u8_zlib(np.maximum(0.0, rain), 10.0, 0, 254),
+            "pop": _pack_u8_zlib(pop, 1.0, 0, 100),
+            "tmpf": _pack_u8_zlib(tmp_f, 1.0, 0, 140),
+            "rh": _pack_u8_zlib(rh, 1.0, 0, 100),
+        }
+
+    n_steps = len(fhrs)
+    steps_out: list[dict[str, str] | None] = [None] * n_steps
+    steps_out[0] = pack_step(got0)
+
+    def sky_worker(idx: int, fh: int) -> tuple[int, dict[str, str]]:
+        s = make_session()
+        g, _, _, _ = _fetch_nbm_sky_step(s, _nbm_hi_url(nbm_cycle, fh), with_coords=False)
+        return idx, pack_step(g)
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(sky_worker, i, fh) for i, fh in enumerate(fhrs) if i > 0]
+        done = 1
+        for fut in as_completed(futs):
+            idx, packed = fut.result()
+            steps_out[idx] = packed
+            done += 1
+            if done % 6 == 0 or done == n_steps:
+                print(f"  NOAA NBM 2.5 km sky: {done}/{n_steps} hours", flush=True)
+
+    times_out = [(nbm_cycle + timedelta(hours=fh)).strftime("%Y-%m-%dT%H:00") for fh in fhrs]
+    return {
+        "v": 1,
+        "rows": n_lat,
+        "cols": n_lon,
+        "box": {"latMin": lat_min, "latMax": lat_max, "lonMin": lon_min, "lonMax": lon_max},
+        "lats": t_lats,
+        "lons": t_lons,
+        "times": times_out,
+        "cycle": nbm_cycle.strftime("%Y-%m-%dT%H:00Z"),
+        "steps": steps_out,
+        "built": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "source": "NOAA NBM 2.5 km",
+    }
+
+
 
 def extract_top2_trains(part_dict: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
@@ -1365,6 +1633,12 @@ def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) 
             "wd": [to_list_round(ca_wd_h[:, j], 0) for j in range(n_ca)],
             "built": built_iso, "source": "NOAA GFS GRIB2",
         })
+        hi_sky_obj = None
+        try:
+            hi_sky_obj = fetch_nbm_hi_sky(session, workers=min(6, workers))
+            write_json("skygrid.json", hi_sky_obj)
+        except Exception as e:
+            print(f"  NOAA NBM 2.5 km skygrid skipped ({e})", flush=True)
 
         # C. All 64 surf spots & buoys (16-day marine forecasts)
         for j, (name, la_s, lo_s) in enumerate(SPOTS):
@@ -1406,6 +1680,10 @@ def build_bundle(out_zip: str, cycle: datetime | None = None, workers: int = 8) 
             "hi_grid": f"{len(hi_lats)}x{len(hi_lons)} (0.25 deg, 96h)",
             "hi_wind_source": hi_wind_obj.get("source", "NOAA GFS 0.25°"),
             "hi_wind_grid": f"{len(hi_wind_obj['lats'])}x{len(hi_wind_obj['lons'])} ({len(hi_wind_obj['times'])} steps)",
+            "hi_sky_grid": (
+                f"{hi_sky_obj['rows']}x{hi_sky_obj['cols']} ({len(hi_sky_obj['times'])} hourly steps, {hi_sky_obj.get('source', 'NBM')})"
+                if hi_sky_obj else "unavailable"
+            ),
             "ca_grid": f"{len(ca_lats)}x{len(ca_lons)} (0.25 deg, 96h)",
             "globe_grid": f"{PAC_ROWS}x{PAC_COLS} (96h wave / 168h wind+pressure)",
         }
